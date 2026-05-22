@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# claude-watch-spinner — pane animado mostrando o que o Claude está fazendo AGORA.
+# Inspirado no loading do próprio Claude Code: asterisco zoomando + cor laranja
+# pulsando + minutagem + cursor piscando.
+# Uso: claude-watch-spinner <project-key>
+set -euo pipefail
+
+LOG_DIR="${CLAUDE_WATCH_DIR:-$HOME/.claude/watch-logs}"
+KEY="${1:-}"
+[ -z "$KEY" ] && { echo "uso: claude-watch-spinner <key>" >&2; exit 1; }
+
+PROJ="$LOG_DIR/$KEY"
+CURRENT="$PROJ/current.txt"
+TOUCHED="$PROJ/touched.log"
+
+# Frames do asterisco "zoomando" — cada caractere fica 2 ticks (smooth)
+frames=(· · · ✱ ✱ ✲ ✲ ✳ ✳ ✴ ✴ ✳ ✳ ✲ ✲ ✱ ✱ · · ·)
+
+# Paleta laranja Claude — pulsa entre bright/normal/dim
+ORANGE_BRIGHT=$'\e[1;38;5;214m'
+ORANGE=$'\e[38;5;208m'
+ORANGE_DIM=$'\e[2;38;5;208m'
+ORANGE_FILE=$'\e[1;38;5;215m'
+breath=("$ORANGE_BRIGHT" "$ORANGE_BRIGHT" "$ORANGE" "$ORANGE" "$ORANGE_DIM" "$ORANGE" "$ORANGE" "$ORANGE_BRIGHT")
+
+# Cores auxiliares
+C_RESET=$'\e[0m'
+C_DIM=$'\e[2m'
+C_BOLD=$'\e[1m'
+C_GREEN=$'\e[1;38;5;46m'
+C_GREEN_DIM=$'\e[2;38;5;46m'
+C_GRAY=$'\e[38;5;244m'
+C_GRAY_DIM=$'\e[2;38;5;240m'
+
+# Mapeia tool → verbo
+verb_of() {
+  case "$1" in
+    Edit) echo "Editing" ;;
+    MultiEdit) echo "Editing" ;;
+    Write) echo "Writing" ;;
+    Bash) echo "Running" ;;
+    Notebook) echo "Notebook" ;;
+    *) echo "$1" ;;
+  esac
+}
+
+format_time() {
+  local s=$1
+  if (( s < 60 )); then
+    printf '%ds' "$s"
+  elif (( s < 3600 )); then
+    printf '%dm %ds' $((s/60)) $((s%60))
+  else
+    printf '%dh %dm' $((s/3600)) $(((s%3600)/60))
+  fi
+}
+
+# Limpa tela só uma vez no início
+printf '\e[2J\e[H'
+
+i=0
+while true; do
+  cur=""
+  [ -f "$CURRENT" ] && cur=$(cat "$CURRENT" 2>/dev/null || true)
+
+  frame_idx=$(( i % ${#frames[@]} ))
+  breath_idx=$(( (i / 3) % ${#breath[@]} ))
+  star="${frames[$frame_idx]}"
+  color="${breath[$breath_idx]}"
+
+  # Cursor piscando: 5 ticks ligado, 5 desligado (≈500ms cada)
+  cursor=""
+  if (( (i / 5) % 2 == 0 )); then
+    cursor="${ORANGE_BRIGHT}▌${C_RESET}"
+  else
+    cursor=" "
+  fi
+
+  if [ -n "$cur" ]; then
+    tool=$(printf '%s' "$cur" | cut -d'|' -f1)
+    file=$(printf '%s' "$cur" | cut -d'|' -f2)
+    start=$(printf '%s' "$cur" | cut -d'|' -f3)
+    now=$(date +%s)
+    elapsed=$((now - start))
+    verb=$(verb_of "$tool")
+    elapsed_str=$(format_time $elapsed)
+
+    line=$(printf '%s%s%s  %s%s%s %s%s%s %s· %s%s%s' \
+      "$color" "$star" "$C_RESET" \
+      "$ORANGE_BRIGHT" "$verb" "$C_RESET" \
+      "$ORANGE_FILE" "$file" "$C_RESET" \
+      "$C_DIM" "$ORANGE_DIM" "$elapsed_str" "$C_RESET")
+    line="$line $cursor"
+  else
+    last_mtime=0
+    if [ -f "$TOUCHED" ]; then
+      last_mtime=$(stat -f '%m' "$TOUCHED" 2>/dev/null || stat -c '%Y' "$TOUCHED" 2>/dev/null || echo 0)
+    fi
+    now=$(date +%s)
+    elapsed=$((now - last_mtime))
+
+    if [ "$last_mtime" -eq 0 ]; then
+      line=$(printf '%s· ready · waiting first activity...%s' "$C_GRAY_DIM" "$C_RESET")
+    elif [ "$elapsed" -lt 3 ]; then
+      line=$(printf '%s✓ done%s  %s%s ago%s' "$C_GREEN" "$C_RESET" "$C_DIM" "$(format_time $elapsed)" "$C_RESET")
+    elif [ "$elapsed" -lt 15 ]; then
+      line=$(printf '%s○ idle%s  %s%s ago%s' "$C_GREEN_DIM" "$C_RESET" "$C_DIM" "$(format_time $elapsed)" "$C_RESET")
+    elif [ "$elapsed" -lt 60 ]; then
+      line=$(printf '%s○ idle%s  %s%s ago%s' "$C_GRAY" "$C_RESET" "$C_DIM" "$(format_time $elapsed)" "$C_RESET")
+    else
+      line=$(printf '%s· idle%s  %s%s ago%s' "$C_GRAY_DIM" "$C_RESET" "$C_DIM" "$(format_time $elapsed)" "$C_RESET")
+    fi
+  fi
+
+  # Redesenha na primeira linha (limpa o resto da linha)
+  printf '\e[H\e[2K%s' "$line"
+
+  i=$((i+1))
+  sleep 0.1
+done

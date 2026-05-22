@@ -1,0 +1,5 @@
+.DS_Store
+*.swp
+*.bak
+*.bak.*
+demo/*.gif.tmp

@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# claude-watch — visualizador paralelo de mudanças do Claude Code (por projeto).
+#
+# Cada projeto tem sua própria pasta de logs e sua própria tmux session.
+# A "chave do projeto" é derivada de $PWD (basename + hash do path completo).
+#
+# Layout:
+#   ┌── ⠋ in-flight ────────────┬──────────────────────────────┐
+#   │                            │                              │
+#   ├── arquivos tocados ────────┤   diffs ao vivo (delta)      │
+#   │                            │                              │
+#   │                            │                              │
+#   ├── build/test ──────────────┤                              │
+#   └────────────────────────────┴──────────────────────────────┘
+#   ● 47 events │ ✎32 ✚8 ⟳7 ⚡3 │ +234 -89 │ last 2s
+#
+# Uso:
+#   claude-watch                 # attach do projeto = $PWD
+#   claude-watch list            # lista todos os projetos com logs
+#   claude-watch reset [path]    # zera logs do projeto
+#   claude-watch tail [path]     # só arquivos tocados
+#   claude-watch diff [path]     # só diffs
+#   claude-watch build [path]    # só builds/tests
+#   claude-watch kill [path]     # mata a tmux session do projeto
+#   claude-watch nuke            # destrói TODOS os logs (cuidado)
+#
+# Atalhos no tmux:
+#   scroll com mouse wheel       # rola histórico do pane
+#   prefix [                     # entra em modo cópia (vi keys)
+#   q                            # sai do modo cópia (voltando pro live)
+set -euo pipefail
+
+LOG_DIR="${CLAUDE_WATCH_DIR:-$HOME/.claude/watch-logs}"
+mkdir -p "$LOG_DIR"
+
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+project_key() {
+  local dir="$1"
+  local base
+  base=$(basename "$dir")
+  base=$(printf '%s' "$base" | tr -c 'A-Za-z0-9._-' '_')
+  local hash
+  hash=$(printf '%s' "$dir" | shasum 2>/dev/null | cut -c1-8)
+  printf '%s-%s' "$base" "$hash"
+}
+
+resolve_project() {
+  local path="${1:-$PWD}"
+  [ -d "$path" ] || { echo "claude-watch: diretório não existe: $path" >&2; exit 2; }
+  path=$(cd "$path" && pwd)
+  PROJECT_DIR="$path"
+  KEY=$(project_key "$path")
+  PROJ_LOG_DIR="$LOG_DIR/$KEY"
+  TOUCHED="$PROJ_LOG_DIR/touched.log"
+  DIFFS="$PROJ_LOG_DIR/diffs.log"
+  BUILDS="$PROJ_LOG_DIR/builds.log"
+  STATS="$PROJ_LOG_DIR/stats.json"
+  CURRENT="$PROJ_LOG_DIR/current.txt"
+  RECENT="$PROJ_LOG_DIR/recent-files.txt"
+  WATCHER_PID="$PROJ_LOG_DIR/watcher.pid"
+  SESSION="cw-$KEY"
+  mkdir -p "$PROJ_LOG_DIR"
+  touch "$TOUCHED" "$DIFFS" "$BUILDS" "$CURRENT" "$RECENT"
+  printf '%s\n' "$PROJECT_DIR" > "$PROJ_LOG_DIR/.path"
+}
+
+start_watcher() {
+  # Sobe fswatch em background pra captar mudanças fora do Claude
+  # (Codex, Cursor, edição manual, etc.). Idempotente.
+  if [ -f "$WATCHER_PID" ] && kill -0 "$(cat "$WATCHER_PID")" 2>/dev/null; then
+    return
+  fi
+  if ! command -v fswatch >/dev/null 2>&1; then
+    echo "(fswatch não instalado — só eventos do Claude serão captados. \`brew install fswatch\` pra cobrir outras CLIs)" >&2
+    return
+  fi
+  nohup "$HOME/.claude/hooks/external-watcher.sh" "$PROJECT_DIR" "$KEY" \
+    > "$PROJ_LOG_DIR/watcher.log" 2>&1 &
+  echo $! > "$WATCHER_PID"
+}
+
+stop_watcher() {
+  if [ -f "$WATCHER_PID" ]; then
+    local pid
+    pid=$(cat "$WATCHER_PID" 2>/dev/null || echo "")
+    if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; fi
+    rm -f "$WATCHER_PID"
+  fi
+}
+
+# ── ações ─────────────────────────────────────────────────────────────────────
+
+attach_session() {
+  resolve_project "${1:-}"
+  start_watcher
+
+  if tmux has-session -t "$SESSION" 2>/dev/null; then
+    tmux attach -t "$SESSION"
+    return
+  fi
+
+  local proj_label
+  proj_label=$(basename "$PROJECT_DIR")
+
+  # Comandos pra cada pane (cada um numa string pra passar ao tmux split)
+  local cmd_spinner="$HOME/bin/claude-watch-spinner '$KEY'"
+  local cmd_touched="printf '\\e[1;36m── arquivos tocados ──\\e[0m\\n'; tail -F '$TOUCHED'"
+  local cmd_diffs="printf '\\e[1;36m── diffs ao vivo ──\\e[0m\\n'; tail -F '$DIFFS' | delta --paging=never --line-numbers --hunk-header-style='omit' --file-style='bold yellow ul'"
+  local cmd_builds="printf '\\e[1;36m── build/test ──\\e[0m\\n'; tail -F '$BUILDS'"
+
+  # cria session com pane 0 = spinner (topo esquerda)
+  tmux new-session -d -s "$SESSION" -n watch "$cmd_spinner"
+
+  # opções da session (mouse, scrollback, status)
+  tmux set-option -t "$SESSION" -g mouse on
+  tmux set-option -t "$SESSION" -g history-limit 50000
+  tmux set-option -t "$SESSION" -g status on
+  tmux set-option -t "$SESSION" -g status-interval 1
+  tmux set-option -t "$SESSION" -g status-style 'bg=colour235,fg=colour244'
+  tmux set-option -t "$SESSION" -g status-left-length 40
+  tmux set-option -t "$SESSION" -g status-right-length 120
+  tmux set-option -t "$SESSION" -g status-left "#[fg=colour39,bold] ⌘ $proj_label #[fg=colour244]│ "
+  tmux set-option -t "$SESSION" -g status-right "#($HOME/bin/claude-watch-statusline $KEY) "
+  tmux set-option -t "$SESSION" -g status-justify left
+
+  # pane 1 (direita inteira): diffs
+  tmux split-window -h -t "${SESSION}:watch" -p 65 "$cmd_diffs"
+
+  # pane 2 (abaixo do spinner = lista de arquivos)
+  tmux select-pane -t "${SESSION}:watch.0"
+  tmux split-window -v -t "${SESSION}:watch.0" -p 80 "$cmd_touched"
+
+  # pane 3 (abaixo da lista = builds)
+  tmux select-pane -t "${SESSION}:watch.1"
+  tmux split-window -v -t "${SESSION}:watch.1" -p 30 "$cmd_builds"
+
+  # foca no diff pra começar
+  tmux select-pane -t "${SESSION}:watch.2"
+  tmux attach -t "$SESSION"
+}
+
+list_projects() {
+  if [ -z "$(ls -A "$LOG_DIR" 2>/dev/null)" ]; then
+    echo "(nenhum projeto registrado ainda — abra um claude e faça uma Edit pra criar)"
+    return
+  fi
+  printf '%-40s  %-10s  %-8s  %s\n' "PROJETO" "ATIVIDADE" "EVENTOS" "PATH"
+  printf '%-40s  %-10s  %-8s  %s\n' "$(printf '%.0s-' {1..40})" "$(printf '%.0s-' {1..10})" "$(printf '%.0s-' {1..8})" "$(printf '%.0s-' {1..40})"
+  for proj_dir in "$LOG_DIR"/*/; do
+    [ -d "$proj_dir" ] || continue
+    local k base path mt events
+    k=$(basename "$proj_dir")
+    path=$(cat "$proj_dir/.path" 2>/dev/null || echo "?")
+    base=$(basename "$path")
+    if [ -f "$proj_dir/touched.log" ]; then
+      mt=$(stat -f '%Sm' -t '%H:%M' "$proj_dir/touched.log" 2>/dev/null || stat -c '%y' "$proj_dir/touched.log" 2>/dev/null | cut -c12-16)
+    else
+      mt="-"
+    fi
+    events=$(jq -r '.events // 0' "$proj_dir/stats.json" 2>/dev/null || echo "0")
+    local marker=" "
+    tmux has-session -t "cw-$k" 2>/dev/null && marker="●"
+    printf ' %s %-38s  %-10s  %-8s  %s\n' "$marker" "$base" "$mt" "$events" "$path"
+  done
+  echo ""
+  echo "● = tmux session aberta. Pra anexar: cd <path> && claude-watch"
+}
+
+case "${1:-attach}" in
+  attach|"")    attach_session "${2:-}" ;;
+  list|ls)      list_projects ;;
+  reset|clear)
+    resolve_project "${2:-}"
+    : > "$TOUCHED"; : > "$DIFFS"; : > "$BUILDS"; : > "$CURRENT"; : > "$STATS"
+    echo "logs zerados: $PROJ_LOG_DIR"
+    ;;
+  tail|files)   resolve_project "${2:-}"; tail -F "$TOUCHED" ;;
+  diff|diffs)   resolve_project "${2:-}"; tail -F "$DIFFS" | delta --paging=never --line-numbers ;;
+  build|builds) resolve_project "${2:-}"; tail -F "$BUILDS" ;;
+  kill|stop)
+    resolve_project "${2:-}"
+    stop_watcher
+    tmux kill-session -t "$SESSION" 2>/dev/null && echo "session $SESSION encerrada." || echo "sem session ativa pra $KEY"
+    ;;
+  nuke)
+    read -r -p "Destruir TODOS os logs em $LOG_DIR? [y/N] " resp
+    [[ "$resp" =~ ^[Yy]$ ]] && rm -rf "$LOG_DIR"/* && echo "tudo zerado." || echo "cancelado."
+    ;;
+  -h|--help|help)
+    sed -n '2,30p' "$0"
+    ;;
+  *)
+    echo "uso: claude-watch [attach|list|reset|tail|diff|build|kill|nuke|help] [path]" >&2
+    exit 1
+    ;;
+esac

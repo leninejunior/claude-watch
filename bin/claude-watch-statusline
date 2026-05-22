@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# claude-watch-statusline — gera a string de status pro tmux (chamada a cada 1s).
+# Lê stats.json e formata: ● 47 events │ ✎ 32 ✚ 8 ⟳ 7 │ +234 -89 │ last 2s
+set -euo pipefail
+
+LOG_DIR="${CLAUDE_WATCH_DIR:-$HOME/.claude/watch-logs}"
+KEY="${1:-}"
+[ -z "$KEY" ] && { echo ""; exit 0; }
+
+STATS="$LOG_DIR/$KEY/stats.json"
+CURRENT="$LOG_DIR/$KEY/current.txt"
+TOUCHED="$LOG_DIR/$KEY/touched.log"
+
+# Sem stats ainda
+if [ ! -s "$STATS" ]; then
+  echo "#[fg=colour244]aguardando primeira atividade..."
+  exit 0
+fi
+
+events=$(jq -r '.events // 0' "$STATS")
+added=$(jq -r '.added // 0' "$STATS")
+removed=$(jq -r '.removed // 0' "$STATS")
+edits=$(jq -r '.by_tool.Edit // 0' "$STATS")
+writes=$(jq -r '.by_tool.Write // 0' "$STATS")
+multis=$(jq -r '.by_tool.MultiEdit // 0' "$STATS")
+bashes=$(jq -r '.by_tool.Bash // 0' "$STATS")
+last=$(jq -r '.last_event // 0' "$STATS")
+
+now=$(date +%s)
+ago=$((now - last))
+
+# Indicador de "ao vivo"
+indicator="#[fg=colour244]○"
+if [ -s "$CURRENT" ]; then
+  indicator="#[fg=colour226,blink]●"
+elif [ "$ago" -lt 3 ]; then
+  indicator="#[fg=colour46]●"
+elif [ "$ago" -lt 30 ]; then
+  indicator="#[fg=colour220]●"
+fi
+
+printf '%s #[fg=colour255]%d events #[fg=colour244]│ #[fg=colour226]✎%d #[fg=colour46]✚%d #[fg=colour51]⟳%d #[fg=colour203]⚡%d #[fg=colour244]│ #[fg=colour46]+%d #[fg=colour203]-%d #[fg=colour244]│ last %ds' \
+  "$indicator" "$events" "$edits" "$writes" "$multis" "$bashes" "$added" "$removed" "$ago"
